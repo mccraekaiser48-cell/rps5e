@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<!-- RustPS5Emu (RPS5E) — Copyright (C) 2025-2026 Vladislav Tislenko aka keklick1337 — SPDX-License-Identifier: GPL-2.0-only -->
+<!--
+  The browser toolbox: what a dump contains, read in the page, with no upload
+  and no emulator. Build it with `web/build.sh`, serve it with any static file
+  server. See docs/WASM.md for why the emulator itself cannot run here.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RPS5E dump toolbox</title>
+<style>
+  :root { color-scheme: dark; --fg: #e6e6e6; --dim: #9aa0a6; --bg: #111417; --card: #1a1f24; --line: #2a3138; --accent: #6cc4ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 1.5rem; background: var(--bg); color: var(--fg);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 60rem; margin-inline: auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1rem; margin: 0 0 .5rem; }
+  p.lead { color: var(--dim); margin: 0 0 1.5rem; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: .6rem; padding: 1rem; margin-bottom: 1rem; }
+  .drop { border: 1px dashed var(--line); border-radius: .5rem; padding: 1rem; text-align: center; color: var(--dim); }
+  .drop.over { border-color: var(--accent); color: var(--fg); }
+  input[type=text], input[type=file] { width: 100%; padding: .45rem .6rem; background: #0d1013; color: var(--fg);
+       border: 1px solid var(--line); border-radius: .4rem; font: inherit; }
+  input[type=text] { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .row { display: flex; gap: .5rem; align-items: center; margin-top: .5rem; flex-wrap: wrap; }
+  .row input[type=text] { flex: 1 1 14rem; }
+  button { padding: .45rem .9rem; background: #22303c; color: var(--fg); border: 1px solid var(--line);
+           border-radius: .4rem; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  pre { margin: .75rem 0 0; padding: .75rem; background: #0d1013; border: 1px solid var(--line); border-radius: .4rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; white-space: pre-wrap;
+        word-break: break-all; max-height: 26rem; overflow: auto; }
+  pre:empty { display: none; }
+  .meta { color: var(--dim); font-size: .85rem; margin-top: .5rem; }
+  .bad { color: #ff9d9d; }
+</style>
+</head>
+<body>
+<h1>RPS5E dump toolbox</h1>
+<p class="lead">SELF/ELF headers, NID lookups and shader disassembly, computed in this page from files on your own
+drive. Nothing is uploaded and nothing is emulated: guest code cannot run in a browser (see
+<code>docs/WASM.md</code>).</p>
+
+<section>
+  <h2>1. Dump headers</h2>
+  <div class="drop" id="elf-drop">Drop <code>eboot.bin</code> (or any SELF/ELF) here, or <input type="file" id="elf-file"></div>
+  <div class="meta" id="elf-meta">Container, entry point, program headers and whether the segments are encrypted.</div>
+  <pre id="elf-out"></pre>
+</section>
+
+<section>
+  <h2>2. NIDs</h2>
+  <div class="row">
+    <input type="text" id="nid-name" placeholder="symbol name, e.g. malloc" autocomplete="off">
+    <button id="nid-name-go">name &rarr; NID</button>
+  </div>
+  <div class="row">
+    <input type="text" id="nid-value" placeholder="NID, e.g. gQX+4GDQjpM" autocomplete="off">
+    <button id="nid-value-go">NID &rarr; name</button>
+  </div>
+  <pre id="nid-out"></pre>
+</section>
+
+<section>
+  <h2>3. Shader disassembly</h2>
+  <div class="drop" id="shader-drop">Drop a dumped shader blob (the <code>RPS5E_DUMP_SHADERS</code> output) here, or <input type="file" id="shader-file"></div>
+  <div class="row">
+    <input type="text" id="shader-base" value="0" placeholder="guest address (hex), e.g. 0x1000">
+    <button id="shader-go">Disassemble</button>
+  </div>
+  <pre id="shader-out"></pre>
+</section>
+
+<script type="module">
+import { load, elfInfo, nidOf, nameOf, disassemble } from "./rps5e.js";
+
+const $ = (id) => document.getElementById(id);
+const print = (el, text) => { el.textContent = text; el.classList.toggle("bad", text.startsWith("error:")); };
+
+for (const [drop, input, onFile] of [
+  ["elf-drop", "elf-file", showElf],
+  ["shader-drop", "shader-file", keepShader],
+]) {
+  const zone = $(drop);
+  zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("over"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+  zone.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    zone.classList.remove("over");
+    const file = e.dataTransfer.files[0];
+    if (file) await onFile(file);
+  });
+  $(input).addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (file) await onFile(file);
+  });
+}
+
+let shader = null;
+
+async function showElf(file) {
+  $("elf-meta").textContent = `${file.name}: ${file.size.toLocaleString()} bytes`;
+  print($("elf-out"), "reading…");
+  try {
+    print($("elf-out"), elfInfo(new Uint8Array(await file.arrayBuffer())));
+  } catch (e) {
+    print($("elf-out"), `error: ${e.message || e}`);
+  }
+}
+
+async function keepShader(file) {
+  shader = new Uint8Array(await file.arrayBuffer());
+  $("shader-out").textContent = `${file.name}: ${shader.length.toLocaleString()} bytes, press Disassemble`;
+}
+
+$("nid-name-go").addEventListener("click", () => {
+  const name = $("nid-name").value.trim();
+  if (!name) return;
+  try { print($("nid-out"), nidOf(name)); } catch (e) { print($("nid-out"), `error: ${e.message || e}`); }
+});
+
+$("nid-value-go").addEventListener("click", () => {
+  const nid = $("nid-value").value.trim();
+  if (!nid) return;
+  try {
+    const name = nameOf(nid);
+    print($("nid-out"), name ? name : `${nid}: not in the database`);
+  } catch (e) { print($("nid-out"), `error: ${e.message || e}`); }
+});
+
+$("shader-go").addEventListener("click", () => {
+  if (!shader) { print($("shader-out"), "error: no shader blob loaded"); return; }
+  const raw = $("shader-base").value.trim() || "0";
+  const base = BigInt(/^0x/i.test(raw) ? raw : `0x${raw}`);
+  print($("shader-out"), "disassembling…");
+  try { print($("shader-out"), disassemble(shader, base)); } catch (e) { print($("shader-out"), `error: ${e.message || e}`); }
+});
+
+try {
+  await load();
+} catch (e) {
+  print($("elf-out"), `error: could not load ${e.message || e} — build it with web/build.sh`);
+}
+</script>
+</body>
+</html>
